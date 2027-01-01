@@ -220,6 +220,7 @@ impl QuickExpanderApp {
     }
 
     fn show_main_window(ctx: &egui::Context) {
+        win_hook::show_main_window_os();
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -897,6 +898,9 @@ impl QuickExpanderApp {
 
 impl eframe::App for QuickExpanderApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if ctx.input(|i| i.viewport().focused) == Some(true) {
+            win_hook::register_main_window_hwnd(win_hook::current_foreground_hwnd());
+        }
         self.poll_engine_events(ctx);
 
         self.poll_tray_events(ctx);
@@ -1241,13 +1245,35 @@ fn setup_system_tray(egui_ctx: &egui::Context) -> Result<TrayState> {
     menu.append(&exit_item)?;
 
     let wake_icon = egui_ctx.clone();
-    TrayIconEvent::set_event_handler(Some(move |_| wake_icon.request_repaint()));
+    TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+        if matches!(
+            event,
+            TrayIconEvent::Click {
+                button: MouseButton::Left,
+                ..
+            } | TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            }
+        ) {
+            win_hook::show_main_window_os();
+            wake_icon.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            wake_icon.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        wake_icon.request_repaint();
+    }));
 
     let wake_menu = egui_ctx.clone();
+    let show_id_immediate = show_id.clone();
     let exit_id_immediate = exit_id.clone();
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
         if event.id == exit_id_immediate {
             std::process::exit(0);
+        }
+        if event.id == show_id_immediate {
+            win_hook::show_main_window_os();
+            wake_menu.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            wake_menu.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         wake_menu.request_repaint();
     }));

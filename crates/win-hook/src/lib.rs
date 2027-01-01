@@ -47,9 +47,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow,
     GetMessageW, GetWindowThreadProcessId, PostThreadMessageW, RegisterClassW, SetForegroundWindow,
-    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT,
-    MSG, WH_KEYBOARD_LL, WINDOW_EX_STYLE, WM_CLIPBOARDUPDATE, WM_KEYDOWN, WM_QUIT, WM_SYSKEYDOWN,
-    WNDCLASSW,
+    SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, HHOOK, HWND_MESSAGE,
+    KBDLLHOOKSTRUCT, MSG, SW_RESTORE, WH_KEYBOARD_LL, WINDOW_EX_STYLE, WM_CLIPBOARDUPDATE,
+    WM_KEYDOWN, WM_QUIT, WM_SYSKEYDOWN, WNDCLASSW,
 };
 
 /// Standard Win32 clipboard format identifier for UTF-16LE Unicode text (`CF_UNICODETEXT`).
@@ -69,6 +69,33 @@ static IGNORE_NEXT_CLIPBOARD: AtomicBool = AtomicBool::new(false);
 
 /// Thread ID of the hidden Win32 message-loop thread (used to post `WM_QUIT` on shutdown).
 static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+
+/// Main GUI window handle (`HWND`) stored so tray and hotkey threads can unhide it via Win32.
+static MAIN_WINDOW_HWND: AtomicIsize = AtomicIsize::new(0);
+
+/// Records the main GUI window `HWND` while it is focused.
+pub fn register_main_window_hwnd(hwnd: isize) {
+    if hwnd != 0 {
+        MAIN_WINDOW_HWND.store(hwnd, Ordering::SeqCst);
+    }
+}
+
+/// Captures the current foreground window `HWND` (used by `app-gui` on startup).
+pub fn current_foreground_hwnd() -> isize {
+    unsafe { GetForegroundWindow().0 as isize }
+}
+
+/// Unhides and brings the main GUI window to the foreground even when `eframe` is sleeping.
+pub fn show_main_window_os() {
+    let hwnd = MAIN_WINDOW_HWND.load(Ordering::SeqCst);
+    if hwnd != 0 {
+        unsafe {
+            let h = HWND(hwnd as *mut _);
+            let _ = ShowWindow(h, SW_RESTORE);
+            let _ = SetForegroundWindow(h);
+        }
+    }
+}
 
 /// Global sender cloned into the `WH_KEYBOARD_LL` C callback.
 static HOOK_TX: std::sync::OnceLock<Sender<HookInputEvent>> = std::sync::OnceLock::new();
@@ -238,17 +265,21 @@ where
                     candidates,
                     target_hwnd: hwnd,
                 });
+                show_main_window_os();
                 on_ui_wake();
             }
         }
         HookInputEvent::OpenSnippetSearchHotkey { hwnd } => {
             let _ = event_tx.send(EngineEvent::OpenSnippetSearch { target_hwnd: hwnd });
+            show_main_window_os();
             on_ui_wake();
         }
         HookInputEvent::OpenClipboardHotkey { hwnd } => {
             let _ = event_tx.send(EngineEvent::OpenClipboardOverlay { target_hwnd: hwnd });
+            show_main_window_os();
             on_ui_wake();
         }
+
         HookInputEvent::ClipboardChanged { hwnd } => {
             if IGNORE_NEXT_CLIPBOARD.swap(false, Ordering::SeqCst) {
                 return Ok(());
@@ -297,8 +328,10 @@ where
                 fields,
                 target_hwnd: hwnd,
             });
+            show_main_window_os();
             on_ui_wake();
         }
+
         Ok(RenderOutcome::Ready {
             steps,
             restore_clipboard,
@@ -500,19 +533,21 @@ unsafe extern "system" fn low_level_keyboard_proc(
                     let fg = GetForegroundWindow();
                     let hwnd_val = fg.0 as isize;
 
+                    let is_down = |vk: VIRTUAL_KEY| -> bool {
+                        (GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000) != 0
+                    };
+
+                    let ctrl_down = is_down(VK_CONTROL) || is_down(VK_LCONTROL);
+                    let shift_down = is_down(VK_SHIFT) || is_down(VK_LSHIFT);
+                    let alt_down = is_down(VK_MENU) || is_down(VK_LMENU);
+                    let win_down = is_down(VK_LWIN) || is_down(VK_RWIN);
+                    let space_down = is_down(VK_SPACE);
+
                     let mut key_state = [0u8; 256];
                     let _ = GetKeyboardState(&mut key_state);
-
-                    let ctrl_down = (key_state[VK_CONTROL.0 as usize] & 0x80) != 0
-                        || (key_state[VK_LCONTROL.0 as usize] & 0x80) != 0;
-                    let shift_down = (key_state[VK_SHIFT.0 as usize] & 0x80) != 0
-                        || (key_state[VK_LSHIFT.0 as usize] & 0x80) != 0;
-                    let alt_down = (key_state[VK_MENU.0 as usize] & 0x80) != 0
-                        || (key_state[VK_LMENU.0 as usize] & 0x80) != 0;
-                    let win_down = (key_state[VK_LWIN.0 as usize] & 0x80) != 0
-                        || (key_state[VK_RWIN.0 as usize] & 0x80) != 0;
-
-                    let space_down = (GetAsyncKeyState(VK_SPACE.0 as i32) as u16 & 0x8000) != 0;
+                    if shift_down {
+                        key_state[VK_SHIFT.0 as usize] = 0x80;
+                    }
 
                     // Global hotkey: Ctrl + Shift + Down -> Open quick snippet search overlay.
                     if ctrl_down && shift_down && !alt_down && !win_down && vk == VK_DOWN {
