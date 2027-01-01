@@ -21,7 +21,6 @@ use win_hook::{start_windows_engine, WindowsEngineHandle};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-
 /// Separator choices for merging multiple clipboard items in the paste overlay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PasteSeparator {
@@ -49,6 +48,15 @@ impl PasteSeparator {
             Self::None => "",
         }
     }
+}
+
+/// Active modal state when multiple snippets share the same trigger.
+struct SnippetPickerState {
+    trigger: String,
+    candidates: Vec<Snippet>,
+    selected_idx: usize,
+    target_hwnd: isize,
+    focus_initialized: bool,
 }
 
 /// Active modal state for filling out a `{{form:...}}` snippet prompt.
@@ -153,16 +161,17 @@ struct QuickExpanderApp {
     status_message: Option<String>,
 
     // Popups / Overlays
+    snippet_picker: Option<SnippetPickerState>,
     form_modal: Option<ActiveFormModal>,
     clipboard_overlay: Option<ClipboardOverlayState>,
+
     should_quit: bool,
     tray: Option<TrayState>,
-
 }
 
 impl QuickExpanderApp {
     /// Initializes SQLite storage, seeds starter snippets on first run, and starts `win-hook`.
-    
+
     fn new(cc: &eframe::CreationContext<'_>, db_path: PathBuf) -> Result<Self> {
         let db = Database::open(&db_path)?;
         seed_initial_data(&db)?;
@@ -177,10 +186,7 @@ impl QuickExpanderApp {
         let folders = db.list_folders()?;
 
         let snippets = db.search_snippets("", None)?;
-        let draft = snippets
-            .first()
-            .map(SnippetDraft::from)
-            .unwrap_or_default();
+        let draft = snippets.first().map(SnippetDraft::from).unwrap_or_default();
 
         Ok(Self {
             db,
@@ -193,8 +199,10 @@ impl QuickExpanderApp {
             snippets,
             draft,
             status_message: None,
+            snippet_picker: None,
             form_modal: None,
             clipboard_overlay: None,
+
             should_quit: false,
             tray,
         })
@@ -226,8 +234,13 @@ impl QuickExpanderApp {
         while let Ok(event) = TrayIconEvent::receiver().try_recv() {
             if matches!(
                 event,
-                TrayIconEvent::Click { button: MouseButton::Left, .. }
-                    | TrayIconEvent::DoubleClick { button: MouseButton::Left, .. }
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    ..
+                } | TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                }
             ) {
                 Self::show_main_window(ctx);
             }
@@ -257,8 +270,6 @@ impl QuickExpanderApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
-
-
 
     /// Reloads folders and filtered snippets from SQLite.
     fn refresh_data(&mut self) {
@@ -325,6 +336,20 @@ impl QuickExpanderApp {
     fn poll_engine_events(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.engine.event_rx.try_recv() {
             match event {
+                EngineEvent::OpenSnippetPicker {
+                    trigger,
+                    candidates,
+                    target_hwnd,
+                } => {
+                    self.snippet_picker = Some(SnippetPickerState {
+                        trigger,
+                        candidates,
+                        selected_idx: 0,
+                        target_hwnd,
+                        focus_initialized: false,
+                    });
+                    Self::show_main_window(ctx);
+                }
                 EngineEvent::OpenFormPrompt {
                     snippet_id,
                     title,
@@ -382,6 +407,117 @@ impl QuickExpanderApp {
         }
     }
 
+    /// Renders a disambiguation popup when multiple snippets share the same trigger.
+    fn render_snippet_picker(&mut self, ctx: &egui::Context) {
+        let Some(picker) = &mut self.snippet_picker else {
+            return;
+        };
+
+        let mut chosen_snippet: Option<Snippet> = None;
+        let mut should_cancel = false;
+
+        egui::Window::new(format!("Choose Snippet for [{}]", picker.trigger))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_min_width(380.0);
+
+                if !picker.focus_initialized {
+                    ui.memory_mut(|m| m.request_focus(ui.id()));
+                    picker.focus_initialized = true;
+                }
+
+                if ui.input(|i| i.key_pressed(egui::Key::ArrowDown))
+                    && !picker.candidates.is_empty()
+                {
+                    picker.selected_idx = (picker.selected_idx + 1) % picker.candidates.len();
+                }
+                if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) && !picker.candidates.is_empty()
+                {
+                    picker.selected_idx = if picker.selected_idx == 0 {
+                        picker.candidates.len() - 1
+                    } else {
+                        picker.selected_idx - 1
+                    };
+                }
+
+                for (idx, snip) in picker.candidates.iter().enumerate() {
+                    let preview: String = snip
+                        .content
+                        .chars()
+                        .take(55)
+                        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+                        .collect();
+                    let label = format!("{}. {} — {}", idx + 1, snip.title, preview);
+
+                    if ui
+                        .selectable_label(picker.selected_idx == idx, label)
+                        .clicked()
+                    {
+                        chosen_snippet = Some(snip.clone());
+                    }
+                }
+
+                if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    chosen_snippet = picker.candidates.get(picker.selected_idx).cloned();
+                }
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Insert (Enter)").clicked() {
+                        chosen_snippet = picker.candidates.get(picker.selected_idx).cloned();
+                    }
+                    if ui.button("Cancel (Esc)").clicked()
+                        || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                    {
+                        should_cancel = true;
+                    }
+                });
+            });
+
+        if let Some(snip) = chosen_snippet {
+            let target_hwnd = picker.target_hwnd;
+            self.snippet_picker = None;
+
+            // If the chosen snippet contains `{{form:...}}`, open its form modal directly.
+            if snip.kind == SnippetKind::RichTemplate && snip.content.contains("{{form:") {
+                if let Ok(engine::RenderOutcome::RequiresForm { fields }) =
+                    engine::evaluate_snippet(&snip, None, |_| None)
+                {
+                    let mut values = HashMap::new();
+                    for f in &fields {
+                        let initial = match &f.kind {
+                            FormFieldKind::Text { default_value } => {
+                                default_value.clone().unwrap_or_default()
+                            }
+                            FormFieldKind::Select { options } => {
+                                options.first().cloned().unwrap_or_default()
+                            }
+                        };
+                        values.insert(f.name.clone(), initial);
+                    }
+                    self.form_modal = Some(ActiveFormModal {
+                        snippet_id: snip.id,
+                        title: snip.title,
+                        fields,
+                        values,
+                        target_hwnd,
+                        focus_initialized: false,
+                    });
+                    return;
+                }
+            }
+
+            let _ = self.engine.cmd_tx.send(EngineCommand::ExecuteSnippet {
+                snippet_id: snip.id,
+                target_hwnd,
+            });
+        } else if should_cancel {
+            self.snippet_picker = None;
+        }
+    }
+
     /// Renders the modal form dialog when a `{{form:...}}` snippet is triggered.
     fn render_form_modal(&mut self, ctx: &egui::Context) {
         let Some(modal) = &mut self.form_modal else {
@@ -405,9 +541,8 @@ impl QuickExpanderApp {
 
                         match &field.kind {
                             FormFieldKind::Text { .. } => {
-                                let resp = ui.add(
-                                    egui::TextEdit::singleline(entry).desired_width(240.0),
-                                );
+                                let resp =
+                                    ui.add(egui::TextEdit::singleline(entry).desired_width(240.0));
                                 if idx == 0 && !modal.focus_initialized {
                                     resp.request_focus();
                                     modal.focus_initialized = true;
@@ -478,8 +613,7 @@ impl QuickExpanderApp {
                 ui.horizontal(|ui| {
                     ui.label("Search:");
                     let search_resp = ui.add(
-                        egui::TextEdit::singleline(&mut overlay.search_query)
-                            .desired_width(240.0),
+                        egui::TextEdit::singleline(&mut overlay.search_query).desired_width(240.0),
                     );
                     if !overlay.focus_initialized {
                         search_resp.request_focus();
@@ -519,7 +653,6 @@ impl QuickExpanderApp {
                                 .take(90)
                                 .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
                                 .collect();
-
 
                             let pos = overlay.selected_ids.iter().position(|&id| id == entry.id);
                             let mut checked = pos.is_some();
@@ -578,11 +711,14 @@ impl QuickExpanderApp {
         if should_paste {
             if let Some(done) = self.clipboard_overlay.take() {
                 if !done.selected_ids.is_empty() {
-                    let _ = self.engine.cmd_tx.send(EngineCommand::PasteClipboardEntries {
-                        entry_ids: done.selected_ids,
-                        separator: done.separator.as_str().to_string(),
-                        target_hwnd: done.target_hwnd,
-                    });
+                    let _ = self
+                        .engine
+                        .cmd_tx
+                        .send(EngineCommand::PasteClipboardEntries {
+                            entry_ids: done.selected_ids,
+                            separator: done.separator.as_str().to_string(),
+                            target_hwnd: done.target_hwnd,
+                        });
                 }
             }
         } else if should_close {
@@ -634,7 +770,6 @@ impl eframe::App for QuickExpanderApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
 
-
                 if let Some(msg) = &self.status_message {
                     ui.separator();
                     ui.label(msg);
@@ -683,9 +818,7 @@ impl eframe::App for QuickExpanderApp {
                             .desired_width(110.0),
                     );
                     if ui.button("+").clicked() && !self.new_folder_name.trim().is_empty() {
-                        let _ = self
-                            .db
-                            .create_folder(self.new_folder_name.trim(), None, 0);
+                        let _ = self.db.create_folder(self.new_folder_name.trim(), None, 0);
                         self.new_folder_name.clear();
                         self.refresh_data();
                     }
@@ -769,11 +902,7 @@ impl eframe::App for QuickExpanderApp {
                         .show_ui(ui, |ui| {
                             ui.selectable_value(&mut self.draft.folder_id, None, "(None)");
                             for f in &self.folders {
-                                ui.selectable_value(
-                                    &mut self.draft.folder_id,
-                                    Some(f.id),
-                                    &f.name,
-                                );
+                                ui.selectable_value(&mut self.draft.folder_id, Some(f.id), &f.name);
                             }
                         });
                     ui.end_row();
@@ -851,6 +980,7 @@ impl eframe::App for QuickExpanderApp {
             });
         });
 
+        self.render_snippet_picker(ctx);
         self.render_form_modal(ctx);
         self.render_clipboard_overlay(ctx);
     }
@@ -887,7 +1017,8 @@ fn seed_initial_data(db: &Database) -> Result<()> {
         trigger: Some(";reply".into()),
         content: "Hello, {{form:Name|Recipient Name|text:Alex}}!
 Topic: {{form:Topic|select:Support,Sales,General}}
-Date: {{date:%d.%m.%Y}}".into(),
+Date: {{date:%d.%m.%Y}}"
+            .into(),
         kind: SnippetKind::RichTemplate,
         options: SnippetOptions::default(),
         is_enabled: true,
@@ -917,11 +1048,10 @@ fn main() -> Result<()> {
         "Quick Expander",
         native_options,
         Box::new(move |cc| {
-            let app = QuickExpanderApp::new(cc, db_path)
-                .expect("Failed to initialize QuickExpanderApp");
+            let app =
+                QuickExpanderApp::new(cc, db_path).expect("Failed to initialize QuickExpanderApp");
             Ok(Box::new(app))
         }),
-
     )
     .map_err(|err| anyhow::anyhow!("eframe failed: {err}"))
     .context("Application terminated unexpectedly")
@@ -957,8 +1087,16 @@ fn setup_system_tray(egui_ctx: &egui::Context) -> Result<TrayState> {
 
             if dist <= 14.5 {
                 let is_q = (6.0..=9.2).contains(&dist)
-                    || (x >= 17 && y >= 17 && x <= 25 && y <= 25 && (x as i32 - y as i32).abs() <= 1);
-                let (r, g, b) = if is_q { (255, 255, 255) } else { (43, 108, 176) };
+                    || (x >= 17
+                        && y >= 17
+                        && x <= 25
+                        && y <= 25
+                        && (x as i32 - y as i32).abs() <= 1);
+                let (r, g, b) = if is_q {
+                    (255, 255, 255)
+                } else {
+                    (43, 108, 176)
+                };
                 rgba[idx..idx + 4].copy_from_slice(&[r, g, b, 255]);
             }
         }

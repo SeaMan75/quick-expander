@@ -12,7 +12,6 @@
 //! worker thread.
 
 //************************ */
-
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -47,10 +46,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow,
-    GetMessageW, GetWindowThreadProcessId, PostThreadMessageW, RegisterClassW,
-    SetForegroundWindow, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK,
-    HWND_MESSAGE, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WINDOW_EX_STYLE, WM_CLIPBOARDUPDATE,
-    WM_KEYDOWN, WM_QUIT, WM_SYSKEYDOWN, WNDCLASSW,
+    GetMessageW, GetWindowThreadProcessId, PostThreadMessageW, RegisterClassW, SetForegroundWindow,
+    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT,
+    MSG, WH_KEYBOARD_LL, WINDOW_EX_STYLE, WM_CLIPBOARDUPDATE, WM_KEYDOWN, WM_QUIT, WM_SYSKEYDOWN,
+    WNDCLASSW,
 };
 
 /// Standard Win32 clipboard format identifier for UTF-16LE Unicode text (`CF_UNICODETEXT`).
@@ -214,38 +213,29 @@ where
             }
 
             let active_app = get_process_exe_name(HWND(hwnd as *mut _));
-            if let Some(matched) = matcher.push_char(ch, active_app.as_deref()) {
-                let outcome = evaluate_snippet(&matched.snippet, None, |offset| {
-                    db.get_clipboard_by_offset(offset)
-                        .ok()
-                        .flatten()
-                        .and_then(|e| e.text_content)
-                });
+            let mut matches = matcher.push_char(ch, active_app.as_deref());
+            if matches.len() == 1 {
+                let matched = matches.remove(0);
+                run_matched_snippet(
+                    db,
+                    &matched.snippet,
+                    matched.chars_to_erase,
+                    hwnd,
+                    event_tx,
+                    on_ui_wake,
+                )?;
+            } else if matches.len() > 1 {
+                let chars_to_erase = matches[0].chars_to_erase;
+                let trigger_label = matches[0].snippet.trigger.clone().unwrap_or_default();
+                let candidates = matches.into_iter().map(|m| m.snippet).collect();
 
-                match outcome {
-                    Ok(RenderOutcome::RequiresForm { fields }) => {
-                        // Erase the typed abbreviation immediately so the target field stays clean
-                        // while the user fills out the popup form.
-                        send_backspaces(matched.chars_to_erase);
-                        let _ = event_tx.send(EngineEvent::OpenFormPrompt {
-                            snippet_id: matched.snippet.id,
-                            title: matched.snippet.title,
-                            fields,
-                            target_hwnd: hwnd,
-                        });
-                        on_ui_wake();
-                    }
-                    Ok(RenderOutcome::Ready {
-                        steps,
-                        restore_clipboard,
-                    }) => {
-                        send_backspaces(matched.chars_to_erase);
-                        execute_action_steps(&steps, restore_clipboard)?;
-                    }
-                    Err(err) => {
-                        eprintln!("[engine] Template evaluation error: {err}");
-                    }
-                }
+                send_backspaces(chars_to_erase);
+                let _ = event_tx.send(EngineEvent::OpenSnippetPicker {
+                    trigger: trigger_label,
+                    candidates,
+                    target_hwnd: hwnd,
+                });
+                on_ui_wake();
             }
         }
         HookInputEvent::OpenClipboardHotkey { hwnd } => {
@@ -272,6 +262,51 @@ where
 }
 
 /// Processes commands sent from `app-gui` (reloading triggers, submitting forms, multi-paste).
+/// Evaluates a single matched snippet and either executes its steps or opens a form prompt.
+fn run_matched_snippet<F>(
+    db: &Database,
+    snippet: &domain::Snippet,
+    chars_to_erase: usize,
+    hwnd: isize,
+    event_tx: &Sender<EngineEvent>,
+    on_ui_wake: &F,
+) -> Result<()>
+where
+    F: Fn(),
+{
+    let outcome = evaluate_snippet(snippet, None, |offset| {
+        db.get_clipboard_by_offset(offset)
+            .ok()
+            .flatten()
+            .and_then(|e| e.text_content)
+    });
+
+    match outcome {
+        Ok(RenderOutcome::RequiresForm { fields }) => {
+            send_backspaces(chars_to_erase);
+            let _ = event_tx.send(EngineEvent::OpenFormPrompt {
+                snippet_id: snippet.id,
+                title: snippet.title.clone(),
+                fields,
+                target_hwnd: hwnd,
+            });
+            on_ui_wake();
+        }
+        Ok(RenderOutcome::Ready {
+            steps,
+            restore_clipboard,
+        }) => {
+            send_backspaces(chars_to_erase);
+            execute_action_steps(&steps, restore_clipboard)?;
+        }
+        Err(err) => {
+            eprintln!("[engine] Template evaluation error: {err}");
+        }
+    }
+    Ok(())
+}
+
+/// Processes commands sent from `app-gui` (reloading triggers, submitting forms, multi-paste).
 fn handle_engine_command(
     cmd: EngineCommand,
     db: &Database,
@@ -282,6 +317,33 @@ fn handle_engine_command(
             let active = db.list_active_triggers()?;
             matcher.reload(active);
         }
+        EngineCommand::ExecuteSnippet {
+            snippet_id,
+            target_hwnd,
+        } => {
+            if let Some(snippet) = db.get_snippet(snippet_id)? {
+                let outcome = evaluate_snippet(&snippet, None, |offset| {
+                    db.get_clipboard_by_offset(offset)
+                        .ok()
+                        .flatten()
+                        .and_then(|e| e.text_content)
+                })?;
+
+                match outcome {
+                    RenderOutcome::Ready {
+                        steps,
+                        restore_clipboard,
+                    } => {
+                        refocus_window(target_hwnd);
+                        execute_action_steps(&steps, restore_clipboard)?;
+                    }
+                    RenderOutcome::RequiresForm { .. } => {
+                        // Handled directly by GUI opening the form modal for `snippet`.
+                    }
+                }
+            }
+        }
+
         EngineCommand::SetPaused(paused) => {
             IS_PAUSED.store(paused, Ordering::SeqCst);
             if paused {
@@ -375,8 +437,9 @@ fn run_win32_message_loop() -> Result<()> {
 
         AddClipboardFormatListener(hwnd).context("AddClipboardFormatListener failed")?;
 
-        let hook: HHOOK = SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), hinstance, 0)
-            .context("SetWindowsHookExW(WH_KEYBOARD_LL) failed")?;
+        let hook: HHOOK =
+            SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), hinstance, 0)
+                .context("SetWindowsHookExW(WH_KEYBOARD_LL) failed")?;
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).into() {
@@ -444,7 +507,13 @@ unsafe extern "system" fn low_level_keyboard_proc(
 
                     let space_down = (GetAsyncKeyState(VK_SPACE.0 as i32) as u16 & 0x8000) != 0;
                     // Global chord: Ctrl + Space + Down -> Open multi-clip paste overlay.
-                    if ctrl_down && space_down && !shift_down && !alt_down && !win_down && vk == VK_DOWN {
+                    if ctrl_down
+                        && space_down
+                        && !shift_down
+                        && !alt_down
+                        && !win_down
+                        && vk == VK_DOWN
+                    {
                         let _ = tx.send(HookInputEvent::OpenClipboardHotkey { hwnd: hwnd_val });
                         // Swallow the Down keystroke so the active window doesn't scroll.
                         return LRESULT(1);
@@ -454,7 +523,14 @@ unsafe extern "system" fn low_level_keyboard_proc(
                         let _ = tx.send(HookInputEvent::Backspace { hwnd: hwnd_val });
                     } else if matches!(
                         vk,
-                        VK_RETURN | VK_TAB | VK_ESCAPE | VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_DELETE
+                        VK_RETURN
+                            | VK_TAB
+                            | VK_ESCAPE
+                            | VK_LEFT
+                            | VK_RIGHT
+                            | VK_UP
+                            | VK_DOWN
+                            | VK_DELETE
                     ) {
                         let _ = tx.send(HookInputEvent::ResetContext);
                     } else if !ctrl_down && !alt_down && !win_down {
@@ -477,10 +553,8 @@ unsafe extern "system" fn low_level_keyboard_proc(
                             if let Ok(text) = String::from_utf16(&utf16_buf[..count as usize]) {
                                 for ch in text.chars() {
                                     if !ch.is_control() {
-                                        let _ = tx.send(HookInputEvent::CharTyped {
-                                            ch,
-                                            hwnd: hwnd_val,
-                                        });
+                                        let _ = tx
+                                            .send(HookInputEvent::CharTyped { ch, hwnd: hwnd_val });
                                     }
                                 }
                             }
@@ -508,7 +582,6 @@ fn execute_action_steps(steps: &[ActionStep], restore_clipboard: bool) -> Result
                 if text.len() <= 32 && !text.contains('\n') && !text.contains('\r') {
                     send_unicode_text(text);
                 } else {
-
                     paste_text_via_clipboard(text, restore_clipboard)?;
                 }
             }
@@ -757,8 +830,11 @@ fn write_clipboard_text(text: &str) -> Result<()> {
             let _ = GlobalUnlock(hmem);
 
             IGNORE_NEXT_CLIPBOARD.store(true, Ordering::SeqCst);
-            SetClipboardData(CF_UNICODETEXT_FORMAT, windows::Win32::Foundation::HANDLE(hmem.0))
-                .context("SetClipboardData failed")?;
+            SetClipboardData(
+                CF_UNICODETEXT_FORMAT,
+                windows::Win32::Foundation::HANDLE(hmem.0),
+            )
+            .context("SetClipboardData failed")?;
             Ok(())
         })();
         let _ = CloseClipboard();

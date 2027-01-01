@@ -85,9 +85,7 @@ pub enum ActionStep {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RenderOutcome {
     /// Snippet requires interactive user input via a GUI popup form before steps can be generated.
-    RequiresForm {
-        fields: Vec<FormField>,
-    },
+    RequiresForm { fields: Vec<FormField> },
     /// Snippet is fully resolved into executable output steps.
     Ready {
         steps: Vec<ActionStep>,
@@ -104,6 +102,7 @@ enum TemplateNode {
     Key { spec: VirtualKeySpec },
     Delay { millis: u64 },
     Form(FormField),
+    Cursor,
 }
 
 /// Parses a raw template string into an AST of [`TemplateNode`] items.
@@ -205,6 +204,7 @@ fn parse_tag(tag_body: &str) -> Result<TemplateNode, EngineError> {
                 .ok_or_else(|| EngineError::InvalidPlaceholder(tag_body.to_string()))?;
             Ok(TemplateNode::Form(parse_form_field(spec_raw)?))
         }
+        "cursor" | "curor" => Ok(TemplateNode::Cursor),
         _ => Err(EngineError::InvalidPlaceholder(tag_body.to_string())),
     }
 }
@@ -300,7 +300,10 @@ where
                 let mut fields = Vec::new();
                 for node in &nodes {
                     if let TemplateNode::Form(field) = node {
-                        if !fields.iter().any(|existing: &FormField| existing.name == field.name) {
+                        if !fields
+                            .iter()
+                            .any(|existing: &FormField| existing.name == field.name)
+                        {
                             fields.push(field.clone());
                         }
                     }
@@ -313,17 +316,30 @@ where
             let empty_map = HashMap::new();
             let values = form_values.unwrap_or(&empty_map);
             let mut steps: Vec<ActionStep> = Vec::new();
+            let mut cursor_seen = false;
+            let mut chars_after_cursor: usize = 0;
 
             for node in nodes {
                 match node {
-                    TemplateNode::Literal(text) => push_text_step(&mut steps, text),
+                    TemplateNode::Literal(text) => {
+                        if cursor_seen {
+                            chars_after_cursor += text.chars().count();
+                        }
+                        push_text_step(&mut steps, text);
+                    }
                     TemplateNode::Date { format } => {
                         let formatted = Local::now().format(&format).to_string();
+                        if cursor_seen {
+                            chars_after_cursor += formatted.chars().count();
+                        }
                         push_text_step(&mut steps, formatted);
                     }
                     TemplateNode::Clipboard { offset } => {
                         let clip_text = clipboard_lookup(offset)
                             .ok_or(EngineError::MissingClipboardEntry(offset))?;
+                        if cursor_seen {
+                            chars_after_cursor += clip_text.chars().count();
+                        }
                         push_text_step(&mut steps, clip_text);
                     }
                     TemplateNode::Form(field) => {
@@ -331,6 +347,9 @@ where
                             .get(&field.name)
                             .cloned()
                             .unwrap_or_else(|| default_field_value(&field));
+                        if cursor_seen {
+                            chars_after_cursor += val.chars().count();
+                        }
                         push_text_step(&mut steps, val);
                     }
                     TemplateNode::Key { spec } => {
@@ -339,7 +358,15 @@ where
                     TemplateNode::Delay { millis } => {
                         steps.push(ActionStep::DelayMs(millis));
                     }
+                    TemplateNode::Cursor => {
+                        cursor_seen = true;
+                        chars_after_cursor = 0;
+                    }
                 }
+            }
+
+            for _ in 0..chars_after_cursor {
+                steps.push(ActionStep::KeyPress(VirtualKeySpec::Left));
             }
 
             Ok(RenderOutcome::Ready {
@@ -485,16 +512,23 @@ impl TriggerMatcher {
     /// - `ch`: Unicode character produced by the keyboard hook.
     /// - `active_app`: Lowercased executable name of the foreground window (e.g., `"notepad.exe"`),
     ///   used to enforce `allowed_apps` and `excluded_apps`.
-    pub fn push_char(&mut self, ch: char, active_app: Option<&str>) -> Option<TriggerMatch> {
+    pub fn push_char(&mut self, ch: char, active_app: Option<&str>) -> Vec<TriggerMatch> {
         if self.history.len() == self.capacity {
             self.history.pop_front();
         }
         self.history.push_back(ch);
 
         let hist_len = self.history.len();
+        let mut matches: Vec<TriggerMatch> = Vec::new();
+        let mut best_len: Option<usize> = None;
 
         for entry in &self.triggers {
             let trig_len = entry.trigger_chars.len();
+            if let Some(max_len) = best_len {
+                if trig_len < max_len {
+                    break;
+                }
+            }
             if trig_len > hist_len {
                 continue;
             }
@@ -526,20 +560,27 @@ impl TriggerMatcher {
                     .iter()
                     .skip(start_idx)
                     .flat_map(|c| c.to_lowercase());
-                entry.lower_chars.iter().all(|&lc| hist_lower.next() == Some(lc))
+                entry
+                    .lower_chars
+                    .iter()
+                    .all(|&lc| hist_lower.next() == Some(lc))
                     && hist_lower.next().is_none()
             };
 
             if matched {
-                self.history.clear();
-                return Some(TriggerMatch {
+                best_len = Some(trig_len);
+                matches.push(TriggerMatch {
                     snippet: entry.snippet.clone(),
                     chars_to_erase: trig_len,
                 });
             }
         }
 
-        None
+        if !matches.is_empty() {
+            self.history.clear();
+        }
+
+        matches
     }
 
     /// Removes the last character from the rolling buffer when the user presses `Backspace`.
@@ -601,24 +642,27 @@ mod tests {
     #[test]
     fn trigger_matching_with_word_boundary_and_backspace() {
         let mut matcher = TriggerMatcher::default();
-        matcher.reload(vec![sample_snippet(";hi", "Hello!", SnippetKind::PlainText)]);
+        matcher.reload(vec![sample_snippet(
+            ";hi",
+            "Hello!",
+            SnippetKind::PlainText,
+        )]);
 
         // Mid-word should not match because word_boundary defaults to true.
         for ch in "abc;hi".chars() {
-            assert!(matcher.push_char(ch, Some("notepad.exe")).is_none());
+            assert!(matcher.push_char(ch, Some("notepad.exe")).is_empty());
         }
 
         matcher.clear_history();
 
         // Typing with a typo + Backspace should recover and match.
-        assert!(matcher.push_char(';', Some("notepad.exe")).is_none());
-        assert!(matcher.push_char('x', Some("notepad.exe")).is_none());
+        assert!(matcher.push_char(';', Some("notepad.exe")).is_empty());
+        assert!(matcher.push_char('x', Some("notepad.exe")).is_empty());
         matcher.handle_backspace();
-        assert!(matcher.push_char('h', Some("notepad.exe")).is_none());
-        let found = matcher
-            .push_char('i', Some("notepad.exe"))
-            .expect("must match ;hi");
-        assert_eq!(found.chars_to_erase, 3);
+        assert!(matcher.push_char('h', Some("notepad.exe")).is_empty());
+        let found = matcher.push_char('i', Some("notepad.exe"));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].chars_to_erase, 3);
     }
 
     #[test]

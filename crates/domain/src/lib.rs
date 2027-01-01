@@ -220,10 +220,15 @@ pub enum EngineEvent {
         /// Handle (`HWND` as `isize`) of the target window to refocus before pasting.
         target_hwnd: isize,
     },
-    /// User pressed the global hotkey to open the multi-clip paste overlay.
-    OpenClipboardOverlay {
+    /// Multiple active snippets share the same typed trigger; ask the user to pick one.
+    OpenSnippetPicker {
+        trigger: String,
+        candidates: Vec<Snippet>,
         target_hwnd: isize,
     },
+    /// User pressed the global hotkey to open the multi-clip paste overlay.
+    OpenClipboardOverlay { target_hwnd: isize },
+
     /// A new item was captured by the OS clipboard listener and persisted.
     ClipboardUpdated(ClipboardEntryId),
 }
@@ -233,6 +238,12 @@ pub enum EngineEvent {
 pub enum EngineCommand {
     /// Reloads all active triggers into the in-memory lookup index after DB edits.
     ReloadSnippets,
+    /// Executes a specific snippet chosen from the disambiguation picker dialog.
+    ExecuteSnippet {
+        snippet_id: SnippetId,
+        target_hwnd: isize,
+    },
+
     /// Submits completed form values so the engine can render and paste the final text.
     SubmitForm {
         snippet_id: SnippetId,
