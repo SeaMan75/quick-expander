@@ -477,7 +477,7 @@ impl QuickExpanderApp {
         let mut chosen_snippet: Option<Snippet> = None;
         let mut should_close = false;
 
-        egui::Window::new("Quick Snippet Search (Ctrl+Space+Up)")
+        egui::Window::new("Quick Snippet Search (Ctrl+Shift+Down)")
             .collapsible(false)
             .resizable(true)
             .default_width(500.0)

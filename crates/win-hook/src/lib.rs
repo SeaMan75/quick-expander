@@ -514,15 +514,10 @@ unsafe extern "system" fn low_level_keyboard_proc(
 
                     let space_down = (GetAsyncKeyState(VK_SPACE.0 as i32) as u16 & 0x8000) != 0;
 
-                    // Global chord: Ctrl + Space + Up -> Open quick snippet search overlay.
-                    if ctrl_down
-                        && space_down
-                        && !shift_down
-                        && !alt_down
-                        && !win_down
-                        && vk == VK_UP
-                    {
+                    // Global hotkey: Ctrl + Shift + Down -> Open quick snippet search overlay.
+                    if ctrl_down && shift_down && !alt_down && !win_down && vk == VK_DOWN {
                         let _ = tx.send(HookInputEvent::OpenSnippetSearchHotkey { hwnd: hwnd_val });
+                        // Swallow the Down keystroke so the active window doesn't select text downward.
                         return LRESULT(1);
                     }
 
