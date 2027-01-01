@@ -11,6 +11,8 @@
 //! All database lookups, trigger matching, and `SendInput` playback execute on a separate
 //! worker thread.
 
+//************************ */
+
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
