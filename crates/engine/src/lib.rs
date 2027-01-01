@@ -449,6 +449,8 @@ struct CompiledTrigger {
 pub struct TriggerMatch {
     /// Matched snippet definition.
     pub snippet: Snippet,
+    /// Exact alias variant that matched (useful when `trigger` has `|` alternatives).
+    pub matched_trigger: String,
     /// Number of typed characters (`Backspace` presses) that must be erased before pasting.
     pub chars_to_erase: usize,
 }
@@ -486,17 +488,26 @@ impl TriggerMatcher {
         let mut compiled: Vec<CompiledTrigger> = snippets
             .into_iter()
             .filter(|s| s.is_enabled)
-            .filter_map(|s| {
-                let trig = s.trigger.as_deref()?.trim();
-                if trig.is_empty() {
-                    return None;
-                }
-                let trigger_chars: Vec<char> = trig.chars().collect();
-                let lower_chars: Vec<char> = trig.chars().flat_map(char::to_lowercase).collect();
-                Some(CompiledTrigger {
-                    snippet: s,
-                    trigger_chars,
-                    lower_chars,
+            .flat_map(|s| {
+                let parts: Vec<String> = s
+                    .trigger
+                    .as_deref()
+                    .unwrap_or("")
+                    .split('|')
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_string)
+                    .collect();
+
+                parts.into_iter().map(move |trig| {
+                    let trigger_chars: Vec<char> = trig.chars().collect();
+                    let lower_chars: Vec<char> =
+                        trig.chars().flat_map(char::to_lowercase).collect();
+                    CompiledTrigger {
+                        snippet: s.clone(),
+                        trigger_chars,
+                        lower_chars,
+                    }
                 })
             })
             .collect();
@@ -569,10 +580,13 @@ impl TriggerMatcher {
 
             if matched {
                 best_len = Some(trig_len);
-                matches.push(TriggerMatch {
-                    snippet: entry.snippet.clone(),
-                    chars_to_erase: trig_len,
-                });
+                if !matches.iter().any(|m| m.snippet.id == entry.snippet.id) {
+                    matches.push(TriggerMatch {
+                        snippet: entry.snippet.clone(),
+                        matched_trigger: entry.trigger_chars.iter().collect(),
+                        chars_to_erase: trig_len,
+                    });
+                }
             }
         }
 

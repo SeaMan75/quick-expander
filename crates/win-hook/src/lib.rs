@@ -226,7 +226,7 @@ where
                 )?;
             } else if matches.len() > 1 {
                 let chars_to_erase = matches[0].chars_to_erase;
-                let trigger_label = matches[0].snippet.trigger.clone().unwrap_or_default();
+                let trigger_label = matches[0].matched_trigger.clone();
                 let candidates = matches.into_iter().map(|m| m.snippet).collect();
 
                 send_backspaces(chars_to_erase);
@@ -237,6 +237,10 @@ where
                 });
                 on_ui_wake();
             }
+        }
+        HookInputEvent::OpenSnippetSearchHotkey { hwnd } => {
+            let _ = event_tx.send(EngineEvent::OpenSnippetSearch { target_hwnd: hwnd });
+            on_ui_wake();
         }
         HookInputEvent::OpenClipboardHotkey { hwnd } => {
             let _ = event_tx.send(EngineEvent::OpenClipboardOverlay { target_hwnd: hwnd });
@@ -506,6 +510,19 @@ unsafe extern "system" fn low_level_keyboard_proc(
                         || (key_state[VK_RWIN.0 as usize] & 0x80) != 0;
 
                     let space_down = (GetAsyncKeyState(VK_SPACE.0 as i32) as u16 & 0x8000) != 0;
+
+                    // Global chord: Ctrl + Space + Up -> Open quick snippet search overlay.
+                    if ctrl_down
+                        && space_down
+                        && !shift_down
+                        && !alt_down
+                        && !win_down
+                        && vk == VK_UP
+                    {
+                        let _ = tx.send(HookInputEvent::OpenSnippetSearchHotkey { hwnd: hwnd_val });
+                        return LRESULT(1);
+                    }
+
                     // Global chord: Ctrl + Space + Down -> Open multi-clip paste overlay.
                     if ctrl_down
                         && space_down

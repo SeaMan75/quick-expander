@@ -50,6 +50,15 @@ impl PasteSeparator {
     }
 }
 
+/// Active modal state for searching and inserting any snippet via global hotkey (`Ctrl+Space+Up`).
+struct SnippetSearchState {
+    target_hwnd: isize,
+    query: String,
+    results: Vec<Snippet>,
+    selected_idx: usize,
+    focus_initialized: bool,
+}
+
 /// Active modal state when multiple snippets share the same trigger.
 struct SnippetPickerState {
     trigger: String,
@@ -161,6 +170,7 @@ struct QuickExpanderApp {
     status_message: Option<String>,
 
     // Popups / Overlays
+    snippet_search: Option<SnippetSearchState>,
     snippet_picker: Option<SnippetPickerState>,
     form_modal: Option<ActiveFormModal>,
     clipboard_overlay: Option<ClipboardOverlayState>,
@@ -199,6 +209,7 @@ impl QuickExpanderApp {
             snippets,
             draft,
             status_message: None,
+            snippet_search: None,
             snippet_picker: None,
             form_modal: None,
             clipboard_overlay: None,
@@ -335,9 +346,57 @@ impl QuickExpanderApp {
     }
 
     /// Drains pending [`EngineEvent`]s emitted by the background Windows hook worker.
+    /// Executes a snippet chosen from the search palette or disambiguation picker,
+    /// opening its `{{form:...}}` dialog if needed.
+    fn trigger_snippet_execution(&mut self, snip: Snippet, target_hwnd: isize) {
+        if snip.kind == SnippetKind::RichTemplate && snip.content.contains("{{form:") {
+            if let Ok(engine::RenderOutcome::RequiresForm { fields }) =
+                engine::evaluate_snippet(&snip, None, |_| None)
+            {
+                let mut values = HashMap::new();
+                for f in &fields {
+                    let initial = match &f.kind {
+                        FormFieldKind::Text { default_value } => {
+                            default_value.clone().unwrap_or_default()
+                        }
+                        FormFieldKind::Select { options } => {
+                            options.first().cloned().unwrap_or_default()
+                        }
+                    };
+                    values.insert(f.name.clone(), initial);
+                }
+                self.form_modal = Some(ActiveFormModal {
+                    snippet_id: snip.id,
+                    title: snip.title,
+                    fields,
+                    values,
+                    target_hwnd,
+                    focus_initialized: false,
+                });
+                return;
+            }
+        }
+
+        let _ = self.engine.cmd_tx.send(EngineCommand::ExecuteSnippet {
+            snippet_id: snip.id,
+            target_hwnd,
+        });
+    }
+
     fn poll_engine_events(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.engine.event_rx.try_recv() {
             match event {
+                EngineEvent::OpenSnippetSearch { target_hwnd } => {
+                    let results = self.db.search_snippets("", None).unwrap_or_default();
+                    self.snippet_search = Some(SnippetSearchState {
+                        target_hwnd,
+                        query: String::new(),
+                        results,
+                        selected_idx: 0,
+                        focus_initialized: false,
+                    });
+                    Self::show_main_window(ctx);
+                }
                 EngineEvent::OpenSnippetPicker {
                     trigger,
                     candidates,
@@ -406,6 +465,113 @@ impl QuickExpanderApp {
                     }
                 }
             }
+        }
+    }
+
+    /// Renders the quick snippet search palette (`Ctrl+Space+Up`).
+    fn render_snippet_search(&mut self, ctx: &egui::Context) {
+        let Some(search) = &mut self.snippet_search else {
+            return;
+        };
+
+        let mut chosen_snippet: Option<Snippet> = None;
+        let mut should_close = false;
+
+        egui::Window::new("Quick Snippet Search (Ctrl+Space+Up)")
+            .collapsible(false)
+            .resizable(true)
+            .default_width(500.0)
+            .default_height(380.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Search:");
+                    let input_resp = ui.add(
+                        egui::TextEdit::singleline(&mut search.query)
+                            .hint_text("Type title, trigger, or content...")
+                            .desired_width(f32::INFINITY),
+                    );
+                    if !search.focus_initialized {
+                        input_resp.request_focus();
+                        search.focus_initialized = true;
+                    }
+                    if input_resp.changed() {
+                        search.results = self
+                            .db
+                            .search_snippets(&search.query, None)
+                            .unwrap_or_default();
+                        search.selected_idx = 0;
+                    }
+                });
+
+                if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) && !search.results.is_empty() {
+                    search.selected_idx = (search.selected_idx + 1) % search.results.len();
+                }
+                if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) && !search.results.is_empty() {
+                    search.selected_idx = if search.selected_idx == 0 {
+                        search.results.len() - 1
+                    } else {
+                        search.selected_idx - 1
+                    };
+                }
+
+                ui.separator();
+
+                egui::ScrollArea::vertical()
+                    .max_height(260.0)
+                    .show(ui, |ui| {
+                        for (idx, snip) in search.results.iter().enumerate() {
+                            let trig = snip
+                                .trigger
+                                .as_deref()
+                                .map(|t| format!(" [{t}]"))
+                                .unwrap_or_default();
+                            let preview: String = snip
+                                .content
+                                .chars()
+                                .take(65)
+                                .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+                                .collect();
+                            let label = format!("{}{} — {}", snip.title, trig, preview);
+
+                            if ui
+                                .selectable_label(search.selected_idx == idx, label)
+                                .clicked()
+                            {
+                                chosen_snippet = Some(snip.clone());
+                            }
+                        }
+                    });
+
+                if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    chosen_snippet = search.results.get(search.selected_idx).cloned();
+                }
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !search.results.is_empty(),
+                            egui::Button::new("Insert (Enter)"),
+                        )
+                        .clicked()
+                    {
+                        chosen_snippet = search.results.get(search.selected_idx).cloned();
+                    }
+                    if ui.button("Close (Esc)").clicked()
+                        || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                    {
+                        should_close = true;
+                    }
+                });
+            });
+
+        if let Some(snip) = chosen_snippet {
+            let target_hwnd = search.target_hwnd;
+            self.snippet_search = None;
+            self.trigger_snippet_execution(snip, target_hwnd);
+        } else if should_close {
+            self.snippet_search = None;
         }
     }
 
@@ -889,8 +1055,8 @@ impl eframe::App for QuickExpanderApp {
                     ui.label("Trigger:");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.draft.trigger)
-                            .hint_text("e.g. ;addr or ;sig")
-                            .desired_width(200.0),
+                            .hint_text("e.g. ;py|жзн")
+                            .desired_width(240.0),
                     );
                     ui.end_row();
 
@@ -984,6 +1150,7 @@ impl eframe::App for QuickExpanderApp {
             });
         });
 
+        self.render_snippet_search(ctx);
         self.render_snippet_picker(ctx);
         self.render_form_modal(ctx);
         self.render_clipboard_overlay(ctx);
