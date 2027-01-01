@@ -1,0 +1,14 @@
+[package]
+name = "app-gui"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+domain.workspace = true
+storage.workspace = true
+engine.workspace = true
+win-hook.workspace = true
+eframe.workspace = true
+crossbeam-channel.workspace = true
+anyhow.workspace = true
+tray-icon.workspace = true
