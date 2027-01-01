@@ -267,7 +267,9 @@ impl QuickExpanderApp {
         }
         if exit_req {
             self.should_quit = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            self.tray.take();
+            self.engine.shutdown();
+            std::process::exit(0);
         }
     }
 
@@ -767,7 +769,9 @@ impl eframe::App for QuickExpanderApp {
 
                 if ui.button("Exit").clicked() {
                     self.should_quit = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    self.tray.take();
+                    self.engine.shutdown();
+                    std::process::exit(0);
                 }
 
                 if let Some(msg) = &self.status_message {
