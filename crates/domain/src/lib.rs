@@ -226,6 +226,8 @@ pub enum EngineEvent {
         candidates: Vec<Snippet>,
         target_hwnd: isize,
     },
+    /// User pressed the global hotkey to open the quick snippet search palette.
+    OpenSnippetSearch { target_hwnd: isize },
     /// User pressed the global hotkey to open the multi-clip paste overlay.
     OpenClipboardOverlay { target_hwnd: isize },
 

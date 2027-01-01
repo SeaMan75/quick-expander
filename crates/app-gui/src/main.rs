@@ -934,9 +934,6 @@ impl eframe::App for QuickExpanderApp {
                 }
 
                 if ui.button("Exit").clicked() {
-                    self.should_quit = true;
-                    self.tray.take();
-                    self.engine.shutdown();
                     std::process::exit(0);
                 }
 
@@ -1247,7 +1244,13 @@ fn setup_system_tray(egui_ctx: &egui::Context) -> Result<TrayState> {
     TrayIconEvent::set_event_handler(Some(move |_| wake_icon.request_repaint()));
 
     let wake_menu = egui_ctx.clone();
-    MenuEvent::set_event_handler(Some(move |_| wake_menu.request_repaint()));
+    let exit_id_immediate = exit_id.clone();
+    MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+        if event.id == exit_id_immediate {
+            std::process::exit(0);
+        }
+        wake_menu.request_repaint();
+    }));
 
     let size = 32usize;
     let mut rgba = vec![0u8; size * size * 4];

@@ -82,8 +82,11 @@ enum HookInputEvent {
     Backspace { hwnd: isize },
     /// Navigation or context-reset key (`Enter`, `Tab`, `Esc`, arrows) was pressed.
     ResetContext,
-    /// Global hotkey pressed (`Ctrl+Shift+V` by default) to summon the clipboard overlay.
+    /// Global chord pressed (`Ctrl+Space+Up`) to summon the quick snippet search popup.
+    OpenSnippetSearchHotkey { hwnd: isize },
+    /// Global hotkey pressed (`Ctrl+Space+Down`) to summon the clipboard overlay.
     OpenClipboardHotkey { hwnd: isize },
+
     /// OS clipboard content changed (`WM_CLIPBOARDUPDATE`).
     ClipboardChanged { hwnd: isize },
 }
